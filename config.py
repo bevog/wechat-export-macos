@@ -16,8 +16,11 @@ if _SYSTEM == "linux":
     _DEFAULT_TEMPLATE_DIR = os.path.expanduser("~/Documents/xwechat_files/your_wxid/db_storage")
     _DEFAULT_PROCESS = "wechat"
 elif _SYSTEM == "darwin":
-    # macOS 使用独立的 C 扫描器 (find_all_keys_macos.c)，此处仅提供 config 默认值
-    _DEFAULT_TEMPLATE_DIR = os.path.expanduser("~/Documents/xwechat_files/your_wxid/db_storage")
+    # WeChat 4.x 沙盒路径（与 find_all_keys_macos.c 一致）
+    _DEFAULT_TEMPLATE_DIR = os.path.expanduser(
+        "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/"
+        "xwechat_files/your_wxid/db_storage"
+    )
     _DEFAULT_PROCESS = "WeChat"
 else:
     _DEFAULT_TEMPLATE_DIR = r"D:\xwechat_files\your_wxid\db_storage"
@@ -102,49 +105,23 @@ def _auto_detect_db_dir_windows():
     return _choose_candidate(candidates)
 
 
-def _auto_detect_db_dir_linux():
-    """自动检测 Linux 微信 db_storage 路径。
-
-    优先搜索当前用户的 home 目录。以 sudo 运行时通过 SUDO_USER 回退到
-    实际用户的 home，避免只搜索 /root 而遗漏真实数据目录。
-    """
-    seen = set()
-    candidates = []
-    search_roots = [
-        os.path.expanduser("~/Documents/xwechat_files"),
-    ]
-    # sudo 运行时，~ 展开为 /root；回退到实际用户的 home
+def _home_dirs():
+    """返回应搜索的用户 home 目录列表（含 sudo 时的真实用户）。"""
+    homes = [os.path.expanduser("~")]
     sudo_user = os.environ.get("SUDO_USER")
     if sudo_user:
-        # 验证 SUDO_USER 是合法系统用户，防止路径注入
         import pwd
         try:
             sudo_home = pwd.getpwnam(sudo_user).pw_dir
         except KeyError:
             sudo_home = None
-        if sudo_home:
-            fallback = os.path.join(sudo_home, "Documents", "xwechat_files")
-            if fallback not in search_roots:
-                search_roots.append(fallback)
+        if sudo_home and sudo_home not in homes:
+            homes.append(sudo_home)
+    return homes
 
-    for root in search_roots:
-        if not os.path.isdir(root):
-            continue
-        pattern = os.path.join(root, "*", "db_storage")
-        for match in glob.glob(pattern):
-            normalized = os.path.normcase(os.path.normpath(match))
-            if os.path.isdir(match) and normalized not in seen:
-                seen.add(normalized)
-                candidates.append(match)
 
-    # 早期 Linux 微信版本（wine/容器方案）使用的数据路径
-    old_path = os.path.expanduser("~/.local/share/weixin/data/db_storage")
-    if os.path.isdir(old_path):
-        normalized = os.path.normcase(os.path.normpath(old_path))
-        if normalized not in seen:
-            candidates.append(old_path)
-
-    # 优先使用最近活跃账号：按 message 目录 mtime 降序（近似排序，best-effort）
+def _sort_candidates_by_activity(candidates):
+    """优先使用最近活跃账号：按 message 目录 mtime 降序。"""
     def _mtime(path):
         msg_dir = os.path.join(path, "message")
         target = msg_dir if os.path.isdir(msg_dir) else path
@@ -154,7 +131,68 @@ def _auto_detect_db_dir_linux():
             return 0
 
     candidates.sort(key=_mtime, reverse=True)
-    return _choose_candidate(candidates)
+    return candidates
+
+
+def _collect_db_storage_under(search_roots):
+    seen = set()
+    candidates = []
+    for root in search_roots:
+        if not os.path.isdir(root):
+            continue
+        pattern = os.path.join(root, "*", "db_storage")
+        for match in glob.glob(pattern):
+            normalized = os.path.normcase(os.path.normpath(match))
+            if os.path.isdir(match) and normalized not in seen:
+                seen.add(normalized)
+                candidates.append(match)
+    return candidates
+
+
+def _auto_detect_db_dir_linux():
+    """自动检测 Linux 微信 db_storage 路径。
+
+    优先搜索当前用户的 home 目录。以 sudo 运行时通过 SUDO_USER 回退到
+    实际用户的 home，避免只搜索 /root 而遗漏真实数据目录。
+    """
+    search_roots = [
+        os.path.join(home, "Documents", "xwechat_files") for home in _home_dirs()
+    ]
+    candidates = _collect_db_storage_under(search_roots)
+
+    # 早期 Linux 微信版本（wine/容器方案）使用的数据路径
+    for home in _home_dirs():
+        old_path = os.path.join(home, ".local", "share", "weixin", "data", "db_storage")
+        if os.path.isdir(old_path):
+            normalized = os.path.normcase(os.path.normpath(old_path))
+            if normalized not in {
+                os.path.normcase(os.path.normpath(c)) for c in candidates
+            }:
+                candidates.append(old_path)
+
+    return _choose_candidate(_sort_candidates_by_activity(candidates))
+
+
+def _auto_detect_db_dir_macos():
+    """自动检测 macOS WeChat 4.x 沙盒内的 db_storage 路径。"""
+    search_roots = []
+    for home in _home_dirs():
+        search_roots.append(
+            os.path.join(
+                home,
+                "Library",
+                "Containers",
+                "com.tencent.xinWeChat",
+                "Data",
+                "Documents",
+                "xwechat_files",
+            )
+        )
+        # 少数非沙盒 / 旧布局兜底
+        search_roots.append(os.path.join(home, "Documents", "xwechat_files"))
+
+    candidates = _collect_db_storage_under(search_roots)
+    return _choose_candidate(_sort_candidates_by_activity(candidates))
 
 
 def auto_detect_db_dir():
@@ -162,6 +200,8 @@ def auto_detect_db_dir():
         return _auto_detect_db_dir_windows()
     if _SYSTEM == "linux":
         return _auto_detect_db_dir_linux()
+    if _SYSTEM == "darwin":
+        return _auto_detect_db_dir_macos()
     return None
 
 
@@ -192,8 +232,14 @@ def load_config():
             print(f"    请手动编辑 {CONFIG_FILE} 中的 db_dir 字段")
             if _SYSTEM == "linux":
                 print("    Linux 默认路径类似: ~/Documents/xwechat_files/<wxid>/db_storage")
+            elif _SYSTEM == "darwin":
+                print(
+                    "    macOS 默认路径类似: ~/Library/Containers/com.tencent.xinWeChat/"
+                    "Data/Documents/xwechat_files/<wxid>/db_storage"
+                )
+                print("    若提示权限不足，请给终端开启「完全磁盘访问权限」")
             else:
-                print(f"    路径可在 微信设置 → 文件管理 中找到")
+                print("    路径可在 微信设置 → 文件管理 中找到")
             sys.exit(1)
     else:
         cfg = {**_DEFAULT, **cfg}
