@@ -21,6 +21,7 @@ macOS 微信聊天记录一键解密导出工具。从运行中的微信进程�
 - 微信桌面版 4.x（已登录，聊天记录已同步）
 - Python 3.8+
 - Xcode Command Line Tools：`xcode-select --install`
+- 终端已授予「完全磁盘访问权限」（系统设置 → 隐私与安全性）
 
 ### 第一步：重签微信（去掉 Hardened Runtime）
 
@@ -35,28 +36,35 @@ sudo codesign --force --deep --sign - /Applications/WeChat.app
 >
 > **替代方案：** 关闭 SIP（`csrutil disable`），则无需重签，但影响范围更大。
 
-### 第二步：编译密钥扫描器
+### 第二步：安装依赖并编译密钥扫描器
 
 ```bash
-cc -O2 -o find_all_keys_macos find_all_keys_macos.c -framework Foundation
+pip3 install -r requirements.txt
+make build
+# 等价于: cc -O2 -o find_all_keys_macos find_all_keys_macos.c -framework Foundation
 ```
 
 ### 第三步：提取密钥
 
 ```bash
 # 确保微信正在运行且已登录
-sudo ./find_all_keys_macos
+make keys
+# 等价于: sudo ./find_all_keys_macos
 ```
 
 输出 `all_keys.json`，包含所有数据库的解密密钥。
 
-### 第四步：安装 Python 依赖 & 解密
+### 第四步：解密数据库
 
 ```bash
-pip3 install pycryptodome
-
-# 首次运行会自动检测微信数据目录并生成 config.json
+# 首次运行会自动检测微信沙盒数据目录并生成 config.json
 python3 decrypt_db.py
+```
+
+macOS 数据目录通常为：
+
+```
+~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>/db_storage
 ```
 
 解密后的数据库在 `./decrypted/` 目录下。
@@ -67,8 +75,11 @@ python3 decrypt_db.py
 # 列出所有会话（按消息数排序）
 python3 export_chat.py --list
 
-# 导出某个联系人的聊天记录（模糊搜索昵称/备注）
+# 导出某个联系人/群的聊天记录（模糊搜索昵称/备注/微信号/wxid）
 python3 export_chat.py --name "张三" --output ~/Downloads/张三
+
+# 只导出某个时间范围
+python3 export_chat.py --name "工作群" --since 2024-01-01 --until 2024-12-31 -o ~/Downloads/work
 
 # 直接指定用户名导出
 python3 export_chat.py --username wxid_xxxxx --output ~/Downloads/output
@@ -79,8 +90,10 @@ python3 export_chat.py --name "张三" --my-wxid wxid_xxxxx --output ~/Downloads
 
 导出文件：
 - `chat.txt` — 纯文本，可直接阅读
-- `chat.csv` — 表格格式，可用 Excel/Numbers 打开
+- `chat.csv` — 表格格式（含发送者 wxid），可用 Excel/Numbers 打开
 - `chat.json` — 结构化 JSON，适合编程分析
+
+群聊会解析每位成员昵称/备注，并自动解压 WCDB zstd 压缩的消息正文。
 
 ## 聊天记录迁移提示
 
@@ -97,9 +110,12 @@ Mac 微信默认只保留在 Mac 上收发的消息。如果需要手机上的�
 |------|------|
 | `find_all_keys_macos.c` | C 语言密钥扫描器，通过 Mach VM API 读取微信进程内存 |
 | `decrypt_db.py` | 数据库解密器，逐页解密 SQLCipher 4 加密的数据库 |
-| `export_chat.py` | 聊天记录导出工具，支持按联系人导出为 TXT/CSV/JSON |
-| `config.py` | 配置加载器，自动检测微信数据目录 |
+| `export_chat.py` | 聊天记录导出工具，支持按联系人/群导出为 TXT/CSV/JSON |
+| `message_utils.py` | 消息解码（zstd）与群聊发送者解析 |
+| `config.py` | 配置加载器，自动检测微信数据目录（含 macOS 沙盒路径） |
 | `key_utils.py` | 密钥工具函数 |
+| `requirements.txt` | Python 依赖 |
+| `Makefile` | 常用命令快捷方式 |
 
 ## 数据库结构
 
@@ -127,23 +143,27 @@ decrypted/
 **Q: `task_for_pid failed` 怎么办？**
 确保：(1) 用 `sudo` 运行；(2) 微信已重签（见第一步）；(3) 微信正在运行。
 
+**Q: 自动检测不到数据目录？**
+给终端开启「完全磁盘访问权限」后重试。也可手动编辑 `config.json` 的 `db_dir` 为：
+`~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<你的wxid>/db_storage`
+
 **Q: 微信更新后还能用吗？**
 微信更新会恢复原始签名，重新执行第一步（重签）即可。
 
-**Q: 导出的消息中为什么有 `[压缩内容]`？**
-微信 WCDB 对部分消息内容使用了 zstd 压缩（`WCDB_CT_message_content=4`），需要额外解压。大部分文本消息不受影响。
+**Q: 导出的消息中为什么还有 `[压缩内容]`？**
+请确认已安装 `zstandard`（`pip3 install -r requirements.txt`）。工具会解压 `WCDB_CT_message_content=4` 的字段；若仍失败，可能是未知压缩格式。
 
 **Q: 图片/视频/语音怎么导出？**
-本工具目前导出文本记录。图片等媒体文件存储在微信的文件目录中（`xwechat_files/.../Message/`），需要通过 `message_resource.db` 关联路径提取，后续版本可能支持。
+本工具目前导出文本记录。图片等媒体文件存储在微信的文件目录中（`xwechat_files/.../msg/`），需要通过资源库关联路径提取，后续版本可能支持。
 
 **Q: 支持群聊吗？**
-支持。群聊的表名是 `Msg_<md5(chatroom_id)>`，导出方式相同。群聊中会显示每个发言者的 wxid（后续可关联到昵称）。
+支持。群聊会显示每位发言者的备注/昵称（解析不到时回退到 wxid），并去掉消息正文里的 `wxid:\n` 前缀。
 
 ## 致谢
 
 - [L1en2407/wechat-decrypt](https://github.com/L1en2407/wechat-decrypt) — C 语言内存扫描器
 - [Thearas/wechat-db-decrypt-macos](https://github.com/Thearas/wechat-db-decrypt-macos) — macOS lldb 密钥提取方案
-- [ylytdeng/wechat-decrypt](https://github.com/ylytdeng/wechat-decrypt) — 原始内存搜索方案
+- [ylytdeng/wechat-decrypt](https://github.com/ylytdeng/wechat-decrypt) — 原始内存搜索方案与 zstd 消息解压参考
 
 ## License
 

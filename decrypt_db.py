@@ -20,12 +20,22 @@ HMAC_SZ = 64
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
 SQLITE_HDR = b'SQLite format 3\x00'
 
-from config import load_config
 from key_utils import get_key_info, strip_key_metadata
-_cfg = load_config()
-DB_DIR = _cfg["db_dir"]
-OUT_DIR = _cfg["decrypted_dir"]
-KEYS_FILE = _cfg["keys_file"]
+
+DB_DIR = None
+OUT_DIR = None
+KEYS_FILE = None
+
+
+def _ensure_config():
+    global DB_DIR, OUT_DIR, KEYS_FILE
+    if DB_DIR is not None:
+        return
+    from config import load_config
+    _cfg = load_config()
+    DB_DIR = _cfg["db_dir"]
+    OUT_DIR = _cfg["decrypted_dir"]
+    KEYS_FILE = _cfg["keys_file"]
 
 
 def derive_mac_key(enc_key, salt):
@@ -110,10 +120,12 @@ def main():
     print("  WeChat 4.0 数据库解密器")
     print("=" * 60)
 
+    _ensure_config()
+
     # 加载密钥
     if not os.path.exists(KEYS_FILE):
         print(f"[ERROR] 密钥文件不存在: {KEYS_FILE}")
-        print("请先运行 find_all_keys.py")
+        print("请先编译并运行: make keys   # 或 sudo ./find_all_keys_macos")
         sys.exit(1)
 
     with open(KEYS_FILE) as f:
